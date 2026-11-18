@@ -22,11 +22,11 @@ describe('General Form Schema', () => {
             lang: 'en',
             timezone: 'Asia/Kolkata',
             time_format: '24h',
+            reply_guard_phrases: 'Juno\nwarehouse B',
             business_hours_id: '1',
             logo_url: 'https://support.example.com/logo.png',
             allowed_file_upload_extensions: ['png', 'pdf'],
-            show_conversation_subject: true,
-            reply_guard_phrases: 'Juno\nwarehouse B'
+            show_conversation_subject: true
         })).not.toThrow()
     })
 

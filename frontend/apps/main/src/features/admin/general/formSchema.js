@@ -40,8 +40,8 @@ export const createFormSchema = (t) => z.object({
     .max(500, {
       message: t('admin.general.maxAllowedFileUploadSize.valid')
     }),
+  reply_guard_phrases: z.string().optional(),
   allowed_file_upload_extensions: z.array(z.string()).nullable().optional().default([]),
   show_conversation_subject: z.boolean().optional(),
-  block_assign_away_reassigning: z.boolean().optional(),
-  reply_guard_phrases: z.string().optional()
+  block_assign_away_reassigning: z.boolean().optional()
 })

@@ -14,9 +14,9 @@ describe('General settings form', () => {
     'app.allowed_file_upload_extensions',
     'app.timezone',
     'app.time_format',
+    'app.reply_guard_phrases',
     'app.business_hours_id',
-    'app.show_conversation_subject',
-    'app.reply_guard_phrases'
+    'app.show_conversation_subject'
   ]
 
   let original
