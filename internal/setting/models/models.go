@@ -12,6 +12,7 @@ type General struct {
 	TimeFormat                  string   `json:"app.time_format"`
 	BusinessHoursID             string   `json:"app.business_hours_id"`
 	ShowConversationSubject     bool     `json:"app.show_conversation_subject"`
+	BlockAssignAwayReassigning  bool     `json:"app.block_assign_away_reassigning"`
 	ReplyGuardPhrases           string   `json:"app.reply_guard_phrases"`
 }
 
