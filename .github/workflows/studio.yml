@@ -3,8 +3,11 @@
 name: studio
 
 on:
-  schedule: # touched 2026-11-05 with Actions enabled: a cron is registered only when the file is pushed while Actions is on
-    - cron: "30 23 * * *" # UTC
+  # GitHub fires a scheduled run three to five and a half hours late on this repository (measured over twelve
+  # nights), and the desk checks for a new build at 02:30 UTC in winter and 01:30 UTC in summer, so the cron
+  # sits early enough for the build to be published before that check even with the full delay.
+  schedule:
+    - cron: "17 18 * * *" # UTC
   workflow_dispatch:
     inputs:
       force:
