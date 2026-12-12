@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,7 +206,8 @@ func TestProviderUnavailableAtStartupInitializesOnFirstUse(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !up.Load() || r.URL.Path != "/.well-known/openid-configuration" {
+		path, ok := strings.CutSuffix(r.URL.Path, "/.well-known/openid-configuration")
+		if !up.Load() || !ok || path == "/unavailable" {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -213,7 +215,7 @@ func TestProviderUnavailableAtStartupInitializesOnFirstUse(t *testing.T) {
 			entered <- struct{}{}
 			<-release
 		}
-		issuer := "http://" + r.Host
+		issuer := "http://" + r.Host + path
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/jwks"})
 	}))
@@ -223,7 +225,12 @@ func TestProviderUnavailableAtStartupInitializesOnFirstUse(t *testing.T) {
 	provider := Provider{ID: 1, ProviderURL: server.URL, ClientID: "desk", RedirectURL: func() (string, error) { return "https://app.example.com/finish", nil }}
 	tightened, removed := provider, provider
 	tightened.ID, removed.ID = 3, 4
-	a, err := New(Config{Providers: []Provider{provider, tightened, removed}}, testutil.NewI18n(t), nil /** rd **/, &lo, nil /** dialControl **/)
+	replaced, changedClient, rotatedSecret := provider, provider, provider
+	replaced.ID, changedClient.ID, rotatedSecret.ID = 5, 6, 7
+	rotatedSecret.ClientSecret = "old"
+	rotatedSecret.VerifyEmail = true
+	cfg := Config{Providers: []Provider{provider, tightened, removed, replaced, changedClient, rotatedSecret}}
+	a, err := New(cfg, testutil.NewI18n(t), nil /** rd **/, &lo, nil /** dialControl **/)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +250,7 @@ func TestProviderUnavailableAtStartupInitializesOnFirstUse(t *testing.T) {
 		t.Fatal("failed reload did not enforce verification for the provider initialized on first use")
 	}
 
-	// Discovery on first use runs without the lock, and what changed meanwhile wins.
+	// Pause discovery to check that concurrent configuration changes take effect.
 	duringDiscovery := func(id int, change func()) {
 		hold.Store(true)
 		done := make(chan struct{})
@@ -284,12 +291,67 @@ func TestProviderUnavailableAtStartupInitializesOnFirstUse(t *testing.T) {
 		t.Fatal("provider removed during discovery was stored")
 	}
 
+	replaced.ProviderURL = server.URL + "/new"
+	changedClient.ClientID = "new"
+	rotatedSecret.ClientSecret = "new"
+	rotatedSecret.VerifyEmail = false
+	unavailable := Provider{ID: 2, ProviderURL: server.URL + "/unavailable"}
+	for _, updated := range []Provider{replaced, changedClient, rotatedSecret} {
+		duringDiscovery(updated.ID, func() {
+			if err := a.Reload(Config{Providers: []Provider{unavailable, updated}}); err == nil {
+				t.Error("expected failed discovery")
+			}
+		})
+		if _, ok := a.providers[updated.ID]; ok {
+			t.Errorf("provider %d stored obsolete discovery results", updated.ID)
+		}
+		loginURL, err := a.LoginURL(updated.ID, "state")
+		if err != nil {
+			t.Errorf("provider %d did not recover: %v", updated.ID, err)
+			continue
+		}
+		oauthCfg := a.oauthCfgs[updated.ID]
+		if !strings.HasPrefix(loginURL, updated.ProviderURL+"/authorize?") {
+			t.Errorf("provider %d redirected to the old issuer", updated.ID)
+		}
+		if oauthCfg.ClientID != updated.ClientID || oauthCfg.ClientSecret != updated.ClientSecret {
+			t.Errorf("provider %d recovered with obsolete credentials", updated.ID)
+		}
+	}
+	if !a.providers[rotatedSecret.ID].verifyEmail {
+		t.Error("failed reload disabled email verification after secret rotation")
+	}
+
 	a.RemoveProvider(1)
 	if err := a.Reload(Config{Providers: []Provider{{ID: 2, ProviderURL: server.URL + "/unavailable"}}}); err == nil {
 		t.Fatal("expected failed discovery")
 	}
 	if _, err := a.LoginURL(1, "state"); err == nil {
 		t.Fatal("removed provider initialized again on first use")
+	}
+}
+
+func TestSessionValidationDuringProviderUpdate(t *testing.T) {
+	a, _, _ := sessionAuthForTest(t, time.Hour)
+	cookie := saveTestSession(t, a, 1)
+
+	a.providerMu.Lock()
+	done := make(chan struct{})
+	defer func() {
+		a.providerMu.Unlock()
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		user, err := a.ValidateSession(sessionRequest(cookie))
+		if err != nil || user.ID != 1 {
+			t.Errorf("session user=%d err=%v, want user=1", user.ID, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session validation blocked on a provider update")
 	}
 }
 

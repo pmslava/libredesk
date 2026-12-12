@@ -76,7 +76,8 @@ type oidcProvider struct {
 
 // Auth is the auth service it manages OIDC authentication and sessions
 type Auth struct {
-	mu           sync.RWMutex
+	providerMu   sync.RWMutex
+	sessionMu    sync.RWMutex
 	cfg          Config
 	i18n         *i18n.I18n
 	oauthCfgs    map[int]oauth2.Config
@@ -101,6 +102,7 @@ func New(cfg Config, i18n *i18n.I18n, rd *redis.Client, logger *logf.Logger, dia
 		lifetime = defaultSessionLifetime
 	}
 	cfg.SessionLifetime = lifetime
+	cfg.Providers = slices.Clone(cfg.Providers)
 
 	sess := simplesessions.New(simplesessions.Options{
 		EnableAutoCreate: false,
@@ -131,7 +133,7 @@ func New(cfg Config, i18n *i18n.I18n, rd *redis.Client, logger *logf.Logger, dia
 		rd:           rd,
 		oidcClient:   oidcClient,
 	}
-	// A provider that fails here stays in cfg.Providers and is initialized on first use.
+	// Login retries discovery for providers that were unavailable at startup.
 	for _, provider := range cfg.Providers {
 		a.initProvider(provider, oauthCfgs, providers, redirectURLs)
 	}
@@ -150,20 +152,25 @@ func (a *Auth) TestProvider(url string) error {
 
 // Reload reloads the auth configuration.
 func (a *Auth) Reload(cfg Config) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.providerMu.Lock()
+	defer a.providerMu.Unlock()
 
-	// Enforce stricter verification even when discovery prevents a full reload.
+	// A failed reload updates retry settings but cannot relax email verification.
 	for _, provider := range cfg.Providers {
-		if current, ok := a.providers[provider.ID]; ok && provider.VerifyEmail {
-			current.verifyEmail = true
-			a.providers[provider.ID] = current
-		}
-		// a.cfg too, since a provider that is not initialized yet is initialized from it on first use.
-		for i, p := range a.cfg.Providers {
-			if p.ID == provider.ID && provider.VerifyEmail {
-				a.cfg.Providers[i].VerifyEmail = true
+		if current, ok := a.providers[provider.ID]; ok {
+			if provider.VerifyEmail {
+				current.verifyEmail = true
+				a.providers[provider.ID] = current
 			}
+			continue
+		}
+		for i, p := range a.cfg.Providers {
+			if p.ID != provider.ID {
+				continue
+			}
+			provider.VerifyEmail = provider.VerifyEmail || p.VerifyEmail
+			a.cfg.Providers[i] = provider
+			break
 		}
 	}
 
@@ -177,7 +184,7 @@ func (a *Auth) Reload(cfg Config) error {
 		}
 	}
 
-	a.cfg.Providers = cfg.Providers
+	a.cfg.Providers = slices.Clone(cfg.Providers)
 	a.oauthCfgs = oauthCfgs
 	a.providers = providers
 	a.redirectURLs = redirectURLs
@@ -185,16 +192,16 @@ func (a *Auth) Reload(cfg Config) error {
 	return nil
 }
 
+// RemoveProvider clears the saved settings so login cannot reactivate a disabled or deleted provider.
 func (a *Auth) RemoveProvider(id int) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.providerMu.Lock()
+	defer a.providerMu.Unlock()
 	delete(a.oauthCfgs, id)
 	delete(a.providers, id)
 	delete(a.redirectURLs, id)
 	a.cfg.Providers = slices.DeleteFunc(a.cfg.Providers, func(p Provider) bool { return p.ID == id })
 }
 
-// initProvider runs OIDC discovery for the provider and adds it to the given maps.
 func (a *Auth) initProvider(provider Provider, oauthCfgs map[int]oauth2.Config, providers map[int]oidcProvider, redirectURLs map[int]func() (string, error)) error {
 	oauthCfg, oidcProv, err := a.buildProvider(provider)
 	if err != nil {
@@ -206,7 +213,7 @@ func (a *Auth) initProvider(provider Provider, oauthCfgs map[int]oauth2.Config, 
 	return nil
 }
 
-// buildProvider runs OIDC discovery for the provider; it does not touch the Auth state, so it can run without a.mu.
+// buildProvider runs OIDC discovery without changing provider state.
 func (a *Auth) buildProvider(provider Provider) (oauth2.Config, oidcProvider, error) {
 	oidcProv, err := oidc.NewProvider(oidc.ClientContext(context.Background(), a.oidcClient), provider.ProviderURL)
 	if err != nil {
@@ -226,7 +233,7 @@ func (a *Auth) buildProvider(provider Provider) (oauth2.Config, oidcProvider, er
 	return oauthCfg, oidcProvider{provider: oidcProv, verifier: verifier, verifyEmail: provider.VerifyEmail}, nil
 }
 
-// configuredProvider returns the provider with the given id from a.cfg; callers hold a.mu.
+// configuredProvider requires the caller to hold providerMu.
 func (a *Auth) configuredProvider(id int) (Provider, bool) {
 	for _, provider := range a.cfg.Providers {
 		if provider.ID == id {
@@ -236,13 +243,12 @@ func (a *Auth) configuredProvider(id int) (Provider, bool) {
 	return Provider{}, false
 }
 
-// ensureProvider initializes a configured provider whose discovery failed earlier, e.g. because the identity provider started after Libredesk.
-// Discovery runs without the lock, so an unreachable identity provider does not block other requests.
+// ensureProvider retries discovery only for configured providers that failed to initialize.
 func (a *Auth) ensureProvider(id int) {
-	a.mu.RLock()
+	a.providerMu.RLock()
 	_, ok := a.providers[id]
 	provider, configured := a.configuredProvider(id)
-	a.mu.RUnlock()
+	a.providerMu.RUnlock()
 	if ok || !configured {
 		return
 	}
@@ -252,11 +258,14 @@ func (a *Auth) ensureProvider(id int) {
 		return
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	// Reload, RemoveProvider or another request may have run during discovery.
+	a.providerMu.Lock()
+	defer a.providerMu.Unlock()
+	// Discovery runs without the lock, so recheck the provider before saving.
 	current, configured := a.configuredProvider(id)
 	if _, ok := a.providers[id]; ok || !configured {
+		return
+	}
+	if current.ProviderURL != provider.ProviderURL || current.ClientID != provider.ClientID || current.ClientSecret != provider.ClientSecret {
 		return
 	}
 	// A failed Reload may have tightened email verification in the meantime.
@@ -270,8 +279,8 @@ func (a *Auth) ensureProvider(id int) {
 // LoginURL returns the login URL for the given provider.
 func (a *Auth) LoginURL(providerID int, state string) (string, error) {
 	a.ensureProvider(providerID)
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.providerMu.RLock()
+	defer a.providerMu.RUnlock()
 	oauthCfg, ok := a.oauthCfgs[providerID]
 	if !ok {
 		return "", envelope.NewError(envelope.InputError, a.i18n.T("validation.notFoundProvider"), nil)
@@ -286,8 +295,8 @@ func (a *Auth) LoginURL(providerID int, state string) (string, error) {
 }
 func (a *Auth) ExchangeOIDCToken(ctx context.Context, providerID int, code string) (string, OIDCclaim, error) {
 	a.ensureProvider(providerID)
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.providerMu.RLock()
+	defer a.providerMu.RUnlock()
 
 	oauthCfg, ok := a.oauthCfgs[providerID]
 	if !ok {
@@ -368,8 +377,8 @@ func (a *Auth) ExchangeOIDCToken(ctx context.Context, providerID int, code strin
 
 // SaveSession creates and sets a session (post successful login/auth).
 func (a *Auth) SaveSession(user amodels.User, r *fastglue.Request) error {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	sess, err := a.sess.NewSession(r, r)
 	if err != nil {
@@ -402,8 +411,8 @@ func (a *Auth) SaveSession(user amodels.User, r *fastglue.Request) error {
 
 // SetSessionValues preserves an existing session and creates one only when the browser has no valid session.
 func (a *Auth) SetSessionValues(r *fastglue.Request, values map[string]any) error {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	sess, err := a.sess.Acquire(r.RequestCtx, r, r)
 	if err == nil {
@@ -426,8 +435,8 @@ func (a *Auth) SetSessionValues(r *fastglue.Request, values map[string]any) erro
 
 // GetSessionValue returns the value for the given key from the session.
 func (a *Auth) GetSessionValue(r *fastglue.Request, key string) (any, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	sess, err := a.sess.Acquire(r.RequestCtx, r, r)
 	if err != nil {
@@ -445,8 +454,8 @@ func (a *Auth) GetSessionValue(r *fastglue.Request, key string) (any, error) {
 
 // SetCSRFCookie sets the CSRF token in the response cookie if not already set.
 func (a *Auth) SetCSRFCookie(r *fastglue.Request) error {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	cookie := r.RequestCtx.Request.Header.Cookie("csrf_token")
 	if cookie == nil {
@@ -468,8 +477,8 @@ func (a *Auth) SetCSRFCookie(r *fastglue.Request) error {
 
 // ValidateSession validates the session and returns the user.
 func (a *Auth) ValidateSession(r *fastglue.Request) (models.User, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	sess, err := a.sess.Acquire(r.RequestCtx, r, r)
 	if err != nil {
@@ -509,8 +518,8 @@ func (a *Auth) ValidateSession(r *fastglue.Request) (models.User, error) {
 
 // DestroySession destroys session
 func (a *Auth) DestroySession(r *fastglue.Request) error {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 
 	sess, err := a.sess.Acquire(r.RequestCtx, r, r)
 	if err == simplesessions.ErrInvalidSession {
@@ -538,8 +547,8 @@ func (a *Auth) DestroySession(r *fastglue.Request) error {
 }
 
 func (a *Auth) DestroyUserSessions(ctx context.Context, userID int) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
 
 	if err := DestroyUserSessions(ctx, a.rd, userID); err != nil {
 		a.logger.Error("error destroying user sessions", "user_id", userID, "error", err)
