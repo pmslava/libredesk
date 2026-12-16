@@ -192,7 +192,7 @@ type userStore interface {
 	GetAgentCachedOrLoad(int) (umodels.User, error)
 	GetSystemUser() (umodels.User, error)
 	ResolveContact(user *umodels.User, policy umodels.ContactPolicy) error
-	UpgradeVisitorToContact(visitorID int) error
+	UpgradeVisitorToContact(visitorID int, email string) (bool, error)
 	GetChannelIdentity(contactID int, channel string) (string, error)
 	LinkChannelIdentity(contactID int, channel, identifier string) (int, error)
 }
@@ -407,7 +407,7 @@ type queries struct {
 	InsertMessage                      *sqlx.Stmt `query:"insert-message"`
 	UpdateMessageStatus                *sqlx.Stmt `query:"update-message-status"`
 	MarkMessagePendingForRetry         *sqlx.Stmt `query:"mark-message-pending-for-retry"`
-	ClearMessageHandoffFormPending     *sqlx.Stmt `query:"clear-message-handoff-form-pending"`
+	SubmitHandoffForm                  *sqlx.Stmt `query:"submit-handoff-form"`
 	UpdateMessageSourceID              *sqlx.Stmt `query:"update-message-source-id"`
 	UpdateMessageSourceIDByUUID        *sqlx.Stmt `query:"update-message-source-id-by-uuid"`
 	ApplyWhatsAppMessageStatus         *sqlx.Stmt `query:"apply-whatsapp-message-status"`
@@ -1364,25 +1364,25 @@ func (m *Manager) BuildEmailThreadingHeaders(conversationID int, selfSourceID st
 	return references, inReplyTo
 }
 
-// SendTransientEmail sends a one-off email through the conversation's inbox, threaded like a reply, without recording it as a conversation message.
-func (m *Manager) SendTransientEmail(inboxID, conversationID int, conversationUUID string, to []string, subject, htmlContent string) error {
+// PrepareTransientEmail resolves the inbox and reply headers before returning a function that sends the email outside the transcript.
+func (m *Manager) PrepareTransientEmail(inboxID, conversationID int, conversationUUID string, to []string, subject, htmlContent string) (func() error, error) {
 	inb, err := m.inboxStore.Get(inboxID)
 	if err != nil {
-		return fmt.Errorf("fetching inbox: %w", err)
+		return nil, fmt.Errorf("fetching inbox: %w", err)
 	}
 	if inb.Channel() != inbox.ChannelEmail {
-		return fmt.Errorf("cannot send email through non-email inbox %d", inboxID)
+		return nil, fmt.Errorf("cannot send email through non-email inbox %d", inboxID)
 	}
 	inboxRecord, err := m.inboxStore.GetDBRecord(inboxID)
 	if err != nil {
-		return fmt.Errorf("fetching inbox sender addresses: %w", err)
+		return nil, fmt.Errorf("fetching inbox sender addresses: %w", err)
 	}
 	sender, err := m.resolveSendFrom(conversationUUID, inboxRecord, "" /* requested */)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	references, inReplyTo := m.BuildEmailThreadingHeaders(conversationID, "")
-	return inb.Send(models.OutboundMessage{
+	msg := models.OutboundMessage{
 		From:             m.emailFromAddress(inb, models.Message{}, sender),
 		To:               to,
 		Subject:          subject,
@@ -1390,7 +1390,8 @@ func (m *Manager) SendTransientEmail(inboxID, conversationID int, conversationUU
 		ConversationUUID: conversationUUID,
 		References:       references,
 		InReplyTo:        inReplyTo,
-	})
+	}
+	return func() error { return inb.Send(msg) }, nil
 }
 
 // NotifyAssignment sends notifications (in-app, WebSocket, email) for an assigned conversation.
