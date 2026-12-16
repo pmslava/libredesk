@@ -65,7 +65,7 @@ jobs:
       # STUDIO_PUSH_TOKEN (a personal token with the workflow scope), when set, can push merges that touch
       # .github/workflows/*; GITHUB_TOKEN cannot.
       - name: Check out studio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: refs/heads/studio # explicit: the release tag is also called studio
           fetch-depth: 0
@@ -148,19 +148,19 @@ jobs:
 
       - name: Set up Go (version from go.mod)
         if: steps.built.outputs.skip != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
       - name: Set up pnpm (version from frontend/package.json packageManager)
         if: steps.built.outputs.skip != 'true'
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
         with:
           package_json_file: frontend/package.json
 
       - name: Set up Node 22
         if: steps.built.outputs.skip != 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
@@ -195,7 +195,7 @@ jobs:
 
       - name: Log in to GHCR
         if: steps.built.outputs.skip != 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
