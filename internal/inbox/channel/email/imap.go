@@ -115,7 +115,7 @@ func (e *Email) dialIMAP(cfg imodels.IMAPConfig) (*imapclient.Client, error) {
 	}
 
 	// Authenticate based on auth type
-	if e.authType == imodels.AuthTypeOAuth2 && e.oauth != nil {
+	if e.usesXOAUTH2() {
 		// Refresh OAuth token if needed
 		oauthConfig, _, err := e.refreshOAuthIfNeeded()
 		if err != nil {
@@ -129,6 +129,7 @@ func (e *Email) dialIMAP(cfg imodels.IMAPConfig) (*imapclient.Client, error) {
 			token:    oauthConfig.AccessToken,
 		}
 		if err := client.Authenticate(saslClient); err != nil {
+			e.discardAppOnlyToken(oauthConfig.AccessToken)
 			e.flagAuthError()
 			client.Logout()
 			return nil, fmt.Errorf("error authenticating with OAuth to IMAP server: %w", err)
