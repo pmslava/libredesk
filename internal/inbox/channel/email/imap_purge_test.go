@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"strings"
 	"testing"
+	"time"
 
 	imodels "github.com/abhinavxd/libredesk/internal/inbox/models"
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
+	"github.com/stretchr/testify/require"
 	"github.com/zerodha/logf"
 )
 
@@ -441,6 +447,47 @@ func TestPurgeMailboxNeverMovesIntoTheScannedMailbox(t *testing.T) {
 	}
 	if result.TrashMailbox != "" {
 		t.Errorf("TrashMailbox = %q, want none", result.TrashMailbox)
+	}
+}
+
+func TestPurgeMessagesMovesOnlyExactMessageIDOverIMAP(t *testing.T) {
+	user := imapmemserver.NewUser("test", "secret")
+	require.NoError(t, user.Create("INBOX", nil))
+	require.NoError(t, user.Create("Trash", nil))
+	for _, id := range []string{"a@example.com", "ba@example.com"} {
+		raw := strings.NewReader("Message-ID: <" + id + ">\r\n\r\nbody")
+		_, err := user.Append("INBOX", raw, &imap.AppendOptions{})
+		require.NoError(t, err)
+	}
+	mem := imapmemserver.New()
+	mem.AddUser(user)
+	server := imapserver.New(&imapserver.Options{
+		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return mem.NewSession(), nil, nil
+		},
+		Caps:         imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapMove: {}, imap.CapUIDPlus: {}},
+		InsecureAuth: true,
+	})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	go server.Serve(listener)
+
+	e := testEmail(t)
+	e.imapCfg = []imodels.IMAPConfig{{
+		Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
+		Username: "test", Password: "secret", Mailbox: "INBOX", TLSType: "none",
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := e.PurgeMessages(ctx, []string{"a@example.com"})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Count(imodels.MailMovedToTrash), "%+v", result)
+	for _, folder := range []string{"INBOX", "Trash"} {
+		status, err := user.Status(folder, &imap.StatusOptions{NumMessages: true, NumUnseen: true})
+		require.NoError(t, err)
+		require.Equal(t, uint32(1), *status.NumMessages, folder)
+		require.Equal(t, uint32(1), *status.NumUnseen, folder)
 	}
 }
 

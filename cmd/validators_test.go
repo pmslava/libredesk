@@ -203,7 +203,28 @@ func TestValidateReadOnlyCustomAttributes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateReadOnlyCustomAttributes(app, definitions, json.RawMessage(tc.stored), tc.incoming)
+			err := validateReadOnlyCustomAttributes(app, definitions, json.RawMessage(tc.stored), tc.incoming, false /* partial */)
+			assertValidation(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateReadOnlyCustomAttributesPartialUpdate(t *testing.T) {
+	app := newValidatorTestApp(t)
+	definitions := []cmodels.CustomAttribute{{Name: "Plan", Key: "plan", ReadOnly: true}}
+	stored := json.RawMessage(`{"plan":"gold","note":"a"}`)
+	for _, tc := range []struct {
+		name    string
+		changes map[string]any
+		wantErr bool
+	}{
+		{"edit another field", map[string]any{"note": "b"}, false},
+		{"remove another field", map[string]any{"note": nil}, false},
+		{"change managed field", map[string]any{"plan": "silver"}, true},
+		{"remove managed field", map[string]any{"plan": nil}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateReadOnlyCustomAttributes(app, definitions, stored, tc.changes, true /* partial */)
 			assertValidation(t, err, tc.wantErr)
 		})
 	}
@@ -215,7 +236,7 @@ func TestValidateReadOnlyCustomAttributesWithoutReadOnlyDefinitions(t *testing.T
 		{Name: "Note", AppliesTo: "contact", DataType: "text", Description: "Agent note", Key: "note"},
 	}
 
-	if err := validateReadOnlyCustomAttributes(app, definitions, json.RawMessage(`{"note":"a"}`), map[string]any{}); err != nil {
+	if err := validateReadOnlyCustomAttributes(app, definitions, json.RawMessage(`{"note":"a"}`), map[string]any{}, false /* partial */); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

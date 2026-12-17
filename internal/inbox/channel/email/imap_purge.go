@@ -92,17 +92,9 @@ func (e *Email) PurgeMessages(ctx context.Context, messageIDs []string) (imodels
 
 // purgeFromMailbox opens the mailbox and hands it to purgeMailbox.
 func (e *Email) purgeFromMailbox(ctx context.Context, cfg imodels.IMAPConfig, pending map[string]struct{}, result *imodels.MailPurgeResult) error {
-	client, err := e.dialIMAP(cfg)
-	if err != nil {
-		return err
-	}
-	defer client.Logout()
-
-	// Read-write: the purge moves, flags and expunges mails in the selected mailbox.
-	if _, err := client.Select(cfg.Mailbox, nil).Wait(); err != nil {
-		return fmt.Errorf("error selecting mailbox %q: %w", cfg.Mailbox, err)
-	}
-	return e.purgeMailbox(ctx, imapPurgeClient{client: client}, cfg.Mailbox, pending, result)
+	return e.withMailbox(ctx, cfg, func(ctx context.Context, client *imapclient.Client) error {
+		return e.purgeMailbox(ctx, imapPurgeClient{client: client}, cfg.Mailbox, pending, result)
+	})
 }
 
 // purgeMailbox moves every pending Message-ID it finds in the selected mailbox to the account's
@@ -372,12 +364,8 @@ func (c imapPurgeClient) FetchMessageIDs(uids imap.UIDSet) (map[imap.UID]string,
 
 	headers := make(map[imap.UID]string, len(buffers))
 	for _, buf := range buffers {
-		// Exactly one section was requested, and the response carries its own section pointer.
-		for _, raw := range buf.BodySection {
-			if messageID := parseMessageIDHeader(raw); messageID != "" {
-				headers[buf.UID] = messageID
-				break
-			}
+		if messageID := parseMessageIDHeader(buf.FindBodySection(section)); messageID != "" {
+			headers[buf.UID] = messageID
 		}
 	}
 	return headers, nil

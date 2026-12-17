@@ -843,7 +843,7 @@ func handleUpdateConversationtags(r *fastglue.Request) error {
 	return r.SendEnvelope(true)
 }
 
-// handleUpdateConversationCustomAttributes updates custom attributes of a conversation.
+// handleUpdateConversationCustomAttributes replaces the custom attributes of a conversation, or merges them when merge=true.
 func handleUpdateConversationCustomAttributes(r *fastglue.Request) error {
 	var (
 		app        = r.Context.(*App)
@@ -867,18 +867,24 @@ func handleUpdateConversationCustomAttributes(r *fastglue.Request) error {
 	}
 
 	// Attributes managed by an integration cannot be edited by hand.
-	if err := enforceReadOnlyCustomAttributes(app, "conversation", conversation.CustomAttributes, attributes); err != nil {
+	merge := r.RequestCtx.QueryArgs().GetBool("merge")
+	if err := enforceReadOnlyCustomAttributes(app, "conversation", conversation.CustomAttributes, attributes, merge); err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
 	// Update custom attributes.
-	if err := app.conversation.UpdateConversationCustomAttributes(uuid, attributes); err != nil {
+	if merge {
+		err = app.conversation.MergeConversationCustomAttributes(uuid, attributes, user)
+	} else {
+		err = app.conversation.UpdateConversationCustomAttributes(uuid, attributes, user)
+	}
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 	return r.SendEnvelope(true)
 }
 
-// handleUpdateContactCustomAttributes updates custom attributes of a contact.
+// handleUpdateContactCustomAttributes adds to the custom attributes of a contact, and removes those sent as null when merge=true.
 func handleUpdateContactCustomAttributes(r *fastglue.Request) error {
 	var (
 		app        = r.Context.(*App)
@@ -901,16 +907,26 @@ func handleUpdateContactCustomAttributes(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
-	// Attributes managed by an integration cannot be edited by hand.
-	if err := enforceReadOnlyCustomAttributes(app, "contact", conversation.Contact.CustomAttributes, attributes); err != nil {
+	// Both contact update modes preserve omitted keys.
+	if err := enforceReadOnlyCustomAttributes(app, "contact", conversation.Contact.CustomAttributes, attributes, true /* partial */); err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
-	if err := app.user.SaveCustomAttributes(conversation.ContactID, attributes, false); err != nil {
+	if r.RequestCtx.QueryArgs().GetBool("merge") {
+		err = app.user.MergeCustomAttributes(conversation.ContactID, attributes)
+	} else {
+		err = app.user.SaveCustomAttributes(conversation.ContactID, attributes, false /** replace **/)
+	}
+	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	// Broadcast update.
-	app.conversation.BroadcastContactUpdate(conversation.ContactID, map[string]any{"custom_attributes": attributes})
+	// The request may hold only some attributes, so broadcast the full saved set.
+	if contact, err := app.user.Get(conversation.ContactID, "" /** email **/, []string{} /** userType **/); err != nil {
+		app.lo.Error("error fetching contact to broadcast custom attributes", "contact_id", conversation.ContactID, "error", err)
+	} else {
+		app.conversation.BroadcastContactUpdate(conversation.ContactID, map[string]any{"custom_attributes": contact.CustomAttributes})
+	}
+	app.automation.EvaluateConversationUpdateRulesByID(conversation.ID, uuid, models.EventConversationContactAttributesChange, user)
 	return r.SendEnvelope(true)
 }
 
@@ -918,16 +934,16 @@ func handleUpdateContactCustomAttributes(r *fastglue.Request) error {
 // It loads the definitions for appliesTo and rejects the request if it changes or drops the stored value of a read only key.
 // Only the agent facing update routes call this, values pushed by integrations - the widget identity JWT, automations and
 // the API - are written by other code paths and stay untouched.
-func enforceReadOnlyCustomAttributes(app *App, appliesTo string, stored json.RawMessage, incoming map[string]any) error {
+func enforceReadOnlyCustomAttributes(app *App, appliesTo string, stored json.RawMessage, incoming map[string]any, partial bool) error {
 	definitions, err := app.customAttribute.GetAll(appliesTo)
 	if err != nil {
 		return err
 	}
-	return validateReadOnlyCustomAttributes(app, definitions, stored, incoming)
+	return validateReadOnlyCustomAttributes(app, definitions, stored, incoming, partial)
 }
 
 // validateReadOnlyCustomAttributes compares the incoming attributes against the stored ones for every read only definition.
-func validateReadOnlyCustomAttributes(app *App, definitions []camodels.CustomAttribute, stored json.RawMessage, incoming map[string]any) error {
+func validateReadOnlyCustomAttributes(app *App, definitions []camodels.CustomAttribute, stored json.RawMessage, incoming map[string]any, partial bool) error {
 	current := map[string]any{}
 	if len(stored) > 0 {
 		if err := json.Unmarshal(stored, &current); err != nil {
@@ -941,6 +957,10 @@ func validateReadOnlyCustomAttributes(app *App, definitions []camodels.CustomAtt
 		}
 		storedValue, hasStored := current[definition.Key]
 		incomingValue, hasIncoming := incoming[definition.Key]
+		// A partial update leaves omitted keys alone, but an explicit null can delete a value.
+		if partial && !hasIncoming {
+			continue
+		}
 		// A null value is the same as an unset one, so dropping it is not an edit.
 		hasStored = hasStored && storedValue != nil
 		hasIncoming = hasIncoming && incomingValue != nil
