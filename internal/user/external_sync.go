@@ -7,6 +7,7 @@ import (
 	"maps"
 
 	"github.com/abhinavxd/libredesk/internal/user/models"
+	wmodels "github.com/abhinavxd/libredesk/internal/webhook/models"
 )
 
 // SyncContactExternalIdentity brings a contact's identity fields in line with what an external
@@ -64,6 +65,10 @@ func (u *Manager) SyncContactExternalIdentity(id int, incoming map[string]string
 	if err := tx.Commit(); err != nil {
 		u.lo.Error("error committing contact identity sync", "contact_id", id, "error", err)
 		return nil, fmt.Errorf("committing contact identity sync: %w", err)
+	}
+	// Like UpdateContactBasicInfo, announce only a change an agent can see; the record alone is internal.
+	if len(apply) > 0 {
+		u.SendContactWebhook(wmodels.EventContactUpdated, id)
 	}
 	return apply, nil
 }

@@ -2,6 +2,7 @@ package user
 
 import (
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -85,5 +86,41 @@ func TestSyncContactExternalIdentity(t *testing.T) {
 	// A contact that no longer exists is not an error.
 	if applied, err := mgr.SyncContactExternalIdentity(contact.ID+1000, map[string]string{models.ExternalSyncFirstName: "Nobody"}); err != nil || applied != nil {
 		t.Errorf("sync of a missing contact = %v, %v; want nil, nil", applied, err)
+	}
+}
+
+func TestSyncContactExternalIdentityWebhook(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	webhooks := &contactWebhooks{}
+	mgr.webhookStore = webhooks
+
+	contact := newContact("ada@example.com", "ext-sync-hook", "Ada", "L")
+	contact.ExternalSync = []byte(`{"first_name":"Ada","email":"ada@example.com"}`)
+	resolve(t, mgr, contact, models.ContactSync)
+
+	for _, tt := range []struct {
+		name     string
+		edit     string
+		incoming map[string]string
+		want     []string
+	}{
+		{"changed claim", "", map[string]string{models.ExternalSyncFirstName: "Augusta"}, []string{"contact.updated"}},
+		{"unchanged claim", "", map[string]string{models.ExternalSyncFirstName: "Augusta"}, nil},
+		{"claim over an agent's edit", "Countess", map[string]string{models.ExternalSyncFirstName: "Ada"}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.edit != "" {
+				if err := mgr.UpdateContactBasicInfo(contact.ID, tt.edit, "", "", "", ""); err != nil {
+					t.Fatalf("UpdateContactBasicInfo: %v", err)
+				}
+			}
+			webhooks.events = nil
+			if _, err := mgr.SyncContactExternalIdentity(contact.ID, tt.incoming); err != nil {
+				t.Fatalf("SyncContactExternalIdentity: %v", err)
+			}
+			if !slices.Equal(webhooks.events, tt.want) {
+				t.Errorf("webhooks = %v, want %v", webhooks.events, tt.want)
+			}
+		})
 	}
 }
