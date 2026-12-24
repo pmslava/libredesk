@@ -4,6 +4,7 @@
 Run it from the repository root while the merge is stopped. HEAD is the fork, MERGE_HEAD is upstream.
 
 - Go, JavaScript, the <script> blocks of Vue files, and other JSON: mergiraf, which merges by syntax instead of by line.
+  It also combines two edits of one statement when they touch different parts of it, such as two added arguments.
 - i18n/*.json: merged key by key.
 - Go, JavaScript and SQL, for what is left: when both sides only added whole top-level declarations, imported names,
   named queries or rows of values at the same place, both are kept, upstream's first, unless they share a line. Shared lines mean both
@@ -23,7 +24,7 @@ import tempfile
 
 SCRIPT_BLOCK = re.compile(r"(^<script\b[^>]*>\n)(.*?)(^</script>)", re.S | re.M)
 HUNK = re.compile(r"^<{7} [^\n]*\n(.*?)^\|{7} [^\n]*\n(.*?)^={7}\n(.*?)^>{7} [^\n]*\n", re.S | re.M)
-MARKER = re.compile(r"^(<{7}|\|{7}|>{7}) ", re.M)
+MARKER = re.compile(r"^(<{7}|\|{7}|>{7})( |$)", re.M)
 # What an addition may consist of to be kept next to another one. Lines inside a function never qualify: two edits of the
 # same code can compile together and still be wrong.
 WHOLE = {
@@ -140,9 +141,8 @@ def resolve(path):
         merged = merge_lines(base, ours, theirs)
     if extension in WHOLE:
         merged = keep_both_additions(merged, WHOLE[extension])
-    left = len(re.findall(r"^<{7} ", merged, re.M))
-    if left or MARKER.search(merged):
-        raise Unresolved(f"{left} real clash(es)")
+    if MARKER.search(merged):
+        raise Unresolved(f"{len(re.findall(r'^<{7}', merged, re.M))} real clash(es)")
     if extension == ".go":
         done = subprocess.run(["gofmt"], input=merged, capture_output=True, text=True)
         if done.returncode:

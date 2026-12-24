@@ -104,6 +104,7 @@ jobs:
             git commit -m "Merge remote-tracking branch 'upstream/main' into studio" \
               -m "Conflicts resolved by .github/studio/resolve.py:" -m "$files"
             echo "resolved=true" >> "$GITHUB_OUTPUT"
+            { echo "files<<EOF"; echo "$files"; echo "EOF"; } >> "$GITHUB_OUTPUT"
             { echo "### Conflicts resolved by fixed rules"; echo; sed 's/^/- /' /tmp/resolve.log; } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -300,6 +301,20 @@ jobs:
         id: push
         continue-on-error: ${{ env.PUSH_TOKEN_SET != 'true' }}
         run: git push origin HEAD:refs/heads/studio
+
+      # Nobody has looked at such a merge, so say which files to look at if the desk behaves oddly.
+      - name: Report a conflict resolved by fixed rules
+        if: steps.merge.outputs.resolved == 'true' && steps.built.outputs.skip != 'true' && env.NTFY_ENABLED == 'true'
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          FILES: ${{ steps.merge.outputs.files }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          msg="Tests passed and $VERSION is published. Merged by rules: $(echo $FILES)"
+          curl -fsS -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: studio: conflict resolved by fixed rules" \
+            -H "Tags: white_check_mark" -H "Priority: low" -H "Click: $RUN_URL" --data-binary "$msg" "$NTFY_URL" \
+            || echo "::warning::ntfy push failed"
 
       - name: Report refused branch push
         if: steps.push.outcome == 'failure'

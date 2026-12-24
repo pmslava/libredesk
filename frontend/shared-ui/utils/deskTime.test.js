@@ -35,6 +35,16 @@ describe('24-hour', () => {
     expect(format(afternoon, pattern)).toBe(want)
   })
 
+  test.each([
+    ['ppp', 'HH:mm:ss z'],
+    ['pppp', 'HH:mm:ss zzzz'],
+    ['PPPppp', 'PPP, HH:mm:ss z']
+  ])('%s keeps its time zone', (pattern, same) => {
+    setTimeFormat('24h')
+    expect(format(afternoon, pattern)).toBe(format(afternoon, same))
+    expect(format(afternoon, pattern)).toMatch(/14:07:09 \S+$/)
+  })
+
   test("upstream's own helpers follow it", () => {
     setTimeFormat('24h')
     expect(formatMessageTimestamp(morning)).toBe('5 Jan, 09:07')

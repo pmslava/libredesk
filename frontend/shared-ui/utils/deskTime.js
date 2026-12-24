@@ -11,12 +11,14 @@ export const setTimeFormat = (value) => {
   timeFormat = value === '24h' ? '24h' : '12h'
 }
 
-// to24Hour rewrites the 12-hour parts of a date-fns pattern: 'h:mm a', 'hh:mm:ss a', and the localized 'p' and 'pp',
+const LOCALIZED_TIMES = { p: 'HH:mm', pp: 'HH:mm:ss', ppp: 'HH:mm:ss z', pppp: 'HH:mm:ss zzzz' }
+
+// to24Hour rewrites the 12-hour parts of a date-fns pattern: 'h:mm a', 'hh:mm:ss a', and the localized 'p' to 'pppp',
 // also right after a date ('PPp', 'PPpp'). Quoted text is left alone.
 const to24Hour = (pattern) =>
-  pattern.replace(/'(?:[^']|'')*'|h{1,2}:mm(:ss)? ?a+|(P*)(p{1,2})(?!p)/g, (match, seconds, date, time) => {
+  pattern.replace(/'(?:[^']|'')*'|h{1,2}:mm(:ss)? ?a+|(P*)(p+)/g, (match, seconds, date, time) => {
     if (match.startsWith("'")) return match
-    if (time) return `${date ? `${date}, ` : ''}${time === 'pp' ? 'HH:mm:ss' : 'HH:mm'}`
+    if (time) return LOCALIZED_TIMES[time] ? `${date ? `${date}, ` : ''}${LOCALIZED_TIMES[time]}` : match
     return seconds ? 'HH:mm:ss' : 'HH:mm'
   })
 
