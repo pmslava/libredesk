@@ -29,6 +29,8 @@ env:
   IMAGE: ghcr.io/pmslava/libredesk
   # Rolling prerelease the box reads: releases/download/<RELEASE_TAG>/manifest.json (public, no token needed).
   RELEASE_TAG: studio-build
+  # Merges by syntax; .github/studio/resolve.py calls it when git alone finds a conflict.
+  MERGIRAF_VERSION: 0.20.0
   GH_REPO: ${{ github.repository }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
@@ -78,7 +80,9 @@ jobs:
           git remote add upstream https://github.com/abhinavxd/libredesk.git
           git fetch upstream
 
-      # Never fails on a conflict itself: it records the conflict so the next step can report it.
+      # Conflicts that fixed rules can close are closed by .github/studio/resolve.py; the build and the tests below then
+      # decide whether the result is released. Never fails on any other conflict itself: it records the files that are
+      # left so the next step can report them.
       # The merge commit is dated like its newest parent, so merging the same two heads again gives the same sha;
       # a merge whose branch push failed is then recognised as already released and not rebuilt every night.
       - name: Merge upstream/main
@@ -92,10 +96,21 @@ jobs:
             exit 0
           fi
           files=$(git diff --name-only --diff-filter=U)
-          git merge --abort
           if [ -z "$files" ]; then
+            git merge --abort
             echo "merge failed without conflicted files"; exit 1
           fi
+          if cargo install --locked --quiet "mergiraf@$MERGIRAF_VERSION" && python3 .github/studio/resolve.py > /tmp/resolve.log; then
+            git commit -m "Merge remote-tracking branch 'upstream/main' into studio" \
+              -m "Conflicts resolved by .github/studio/resolve.py:" -m "$files"
+            echo "resolved=true" >> "$GITHUB_OUTPUT"
+            { echo "### Conflicts resolved by fixed rules"; echo; sed 's/^/- /' /tmp/resolve.log; } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat /tmp/resolve.log 2> /dev/null || true
+          left=$(git diff --name-only --diff-filter=U)
+          files=${left:-$files}
+          git merge --abort
           echo "conflict=true" >> "$GITHUB_OUTPUT"
           { echo "files<<EOF"; echo "$files"; echo "EOF"; } >> "$GITHUB_OUTPUT"
 
@@ -318,6 +333,11 @@ jobs:
         env:
           NTFY_URL: ${{ secrets.NTFY_URL }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          RESOLVED: ${{ steps.merge.outputs.resolved }}
         run: |
+          msg="Run: $RUN_URL"
+          if [ "$RESOLVED" = "true" ]; then
+            msg="Tonight's conflict was resolved by fixed rules, but the build or the tests did not pass with it. $msg"
+          fi
           curl -fsS -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: studio pipeline failed" -H "Tags: rotating_light" \
-            -H "Priority: high" -H "Click: $RUN_URL" --data-binary "Run: $RUN_URL" "$NTFY_URL"
+            -H "Priority: high" -H "Click: $RUN_URL" --data-binary "$msg" "$NTFY_URL"
