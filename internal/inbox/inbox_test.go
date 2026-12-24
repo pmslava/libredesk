@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/abhinavxd/libredesk/internal/crypto"
+	"github.com/abhinavxd/libredesk/internal/envelope"
 	imodels "github.com/abhinavxd/libredesk/internal/inbox/models"
 	"github.com/abhinavxd/libredesk/internal/stringutil"
 	"github.com/abhinavxd/libredesk/internal/testutil"
@@ -58,7 +59,8 @@ func TestInboxEmailAddresses(t *testing.T) {
 
 	updated, err := mgr.Update(first.ID, makeInbox("Support", "support@example.com", "accounts@example.com"))
 	require.NoError(t, err)
-	require.Equal(t, "accounts@example.com", updated.Aliases[0].Email)
+	require.Equal(t, "billing@example.com", updated.Before.Aliases[0].Email)
+	require.Equal(t, "accounts@example.com", updated.After.Aliases[0].Email)
 	var status string
 	_, err = db.ExecContext(ctx, `UPDATE inbox_email_addresses SET verification_status = 'verified' WHERE inbox_id = $1 AND email = 'accounts@example.com'`, first.ID)
 	require.NoError(t, err)
@@ -120,8 +122,8 @@ func TestInboxEmailAddresses(t *testing.T) {
 	omitted.Aliases = nil
 	updated, err = mgr.Update(first.ID, omitted)
 	require.NoError(t, err)
-	require.Len(t, updated.Aliases, 1)
-	require.Equal(t, imodels.AliasVerificationVerified, updated.Aliases[0].VerificationStatus)
+	require.Len(t, updated.After.Aliases, 1)
+	require.Equal(t, imodels.AliasVerificationVerified, updated.After.Aliases[0].VerificationStatus)
 
 	mgr.inboxes[first.ID] = &aliasVerificationTestInbox{send: func(alias, token string) error {
 		return errors.New("SMTP rejected sender")
@@ -173,8 +175,8 @@ func TestInboxEmailAddresses(t *testing.T) {
 	require.NoError(t, err)
 	updated, err = mgr.Update(first.ID, record)
 	require.NoError(t, err)
-	require.Equal(t, imodels.AliasVerificationNotVerified, updated.Aliases[0].VerificationStatus)
-	require.Nil(t, updated.Aliases[0].VerifiedAt)
+	require.Equal(t, imodels.AliasVerificationNotVerified, updated.After.Aliases[0].VerificationStatus)
+	require.Nil(t, updated.After.Aliases[0].VerifiedAt)
 
 	record, err = mgr.GetDBRecord(first.ID)
 	require.NoError(t, err)
@@ -186,10 +188,10 @@ func TestInboxEmailAddresses(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, mgr.StartAliasVerification(ctx, first.ID, "accounts@example.com"))
 
-	updated.Aliases = imodels.EmailAliases{}
-	updated, err = mgr.Update(first.ID, updated)
+	updated.After.Aliases = imodels.EmailAliases{}
+	updated, err = mgr.Update(first.ID, updated.After)
 	require.NoError(t, err)
-	require.Empty(t, updated.Aliases)
+	require.Empty(t, updated.After.Aliases)
 
 }
 
@@ -202,8 +204,10 @@ func TestLivechatSecretStaysEncryptedOnUpdate(t *testing.T) {
 	created, err := mgr.Create(imodels.Inbox{Name: "Chat", Channel: ChannelLiveChat, Enabled: true, Config: json.RawMessage(`{}`), Secret: null.StringFrom("widget-secret")})
 	require.NoError(t, err)
 	created.Secret = null.StringFrom(strings.Repeat(stringutil.PasswordDummy, 10))
-	_, err = mgr.Update(created.ID, created)
+	result, err := mgr.Update(created.ID, created)
 	require.NoError(t, err)
+	require.Equal(t, "widget-secret", result.Before.Secret.String)
+	require.Equal(t, result.Before.Secret, result.After.Secret)
 
 	var stored string
 	require.NoError(t, db.Get(&stored, `SELECT secret FROM inboxes WHERE id = $1`, created.ID))
@@ -211,6 +215,56 @@ func TestLivechatSecretStaysEncryptedOnUpdate(t *testing.T) {
 	record, err := mgr.GetDBRecord(created.ID)
 	require.NoError(t, err)
 	require.Equal(t, "widget-secret", record.Secret.String)
+}
+
+func TestCaptchaSecretOnUpdate(t *testing.T) {
+	db := testutil.NewDB(t, "inbox_captcha_secret")
+	lo := logf.New(logf.Opts{})
+	mgr, err := New(&lo, db, testutil.NewI18n(t), "01234567890123456789012345678901")
+	require.NoError(t, err)
+
+	created, err := mgr.Create(imodels.Inbox{Name: "Chat", Channel: ChannelLiveChat, Enabled: true, Config: json.RawMessage(`{"captcha_provider":"turnstile","captcha_site_key":"site","captcha_secret_key":"cf-secret"}`)})
+	require.NoError(t, err)
+
+	storedSecret := func() string {
+		var stored string
+		require.NoError(t, db.Get(&stored, `SELECT config->>'captcha_secret_key' FROM inboxes WHERE id = $1`, created.ID))
+		return stored
+	}
+	require.True(t, crypto.IsEncrypted(storedSecret()))
+
+	// The admin API returns the secret masked, and saving the mask keeps the stored secret.
+	require.NoError(t, created.ClearPasswords())
+	require.NotContains(t, string(created.Config), "cf-secret")
+	_, err = mgr.Update(created.ID, created)
+	require.NoError(t, err)
+	record, err := mgr.GetDBRecord(created.ID)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"captcha_provider":"turnstile","captcha_site_key":"site","captcha_secret_key":"cf-secret"}`, string(record.Config))
+
+	for _, config := range []string{
+		`{"captcha_provider":"hcaptcha","captcha_site_key":"new-site","captcha_secret_key":"` + strings.Repeat(stringutil.PasswordDummy, 10) + `"}`,
+		`{"captcha_provider":"hcaptcha","captcha_site_key":"site","captcha_secret_key":"new-secret"}`,
+		`{"captcha_provider":"hcaptcha","captcha_site_key":"new-site","captcha_secret_key":"cf-secret"}`,
+	} {
+		created.Config = json.RawMessage(config)
+		_, err = mgr.Update(created.ID, created)
+		var inputErr envelope.Error
+		require.ErrorAs(t, err, &inputErr)
+		require.Equal(t, envelope.InputError, inputErr.ErrorType)
+	}
+	created.Config = json.RawMessage(`{"captcha_provider":"hcaptcha","captcha_site_key":"new-site","captcha_secret_key":"new-secret"}`)
+	result, err := mgr.Update(created.ID, created)
+	require.NoError(t, err)
+	require.JSONEq(t, string(created.Config), string(result.After.Config))
+	require.True(t, crypto.IsEncrypted(storedSecret()))
+
+	record = result.After
+	require.NoError(t, record.ClearPasswords())
+	record.Config = json.RawMessage(strings.Replace(string(record.Config), "hcaptcha", "none", 1))
+	result, err = mgr.Update(created.ID, record)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"captcha_provider":"none"}`, string(result.After.Config))
 }
 
 func TestEmailSendingConfigChanged(t *testing.T) {

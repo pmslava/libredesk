@@ -216,7 +216,7 @@
         </FormField>
       </FormGrid>
     </fieldset>
-    <div class="flex border-t border-border pt-4">
+    <div class="flex pt-4">
       <Button type="submit" :isLoading="formLoading">{{ submitLabel }}</Button>
     </div>
   </form>

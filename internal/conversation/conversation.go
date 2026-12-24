@@ -68,6 +68,9 @@ var (
 const (
 	conversationsListMaxPageSize = 500
 
+	// A replacement SLA starts a new set of targets for the conversation.
+	latestAppliedSLA = `FROM applied_slas WHERE conversation_id = conversations.id ORDER BY created_at DESC, id DESC LIMIT 1`
+
 	automationNotifyEmailContent = `<p style="white-space: pre-line;">{{ .Message.Content }}</p>
 
 <p>
@@ -78,7 +81,25 @@ const (
 
 var ListFilterRenderers = dbutil.FieldRenderers{
 	"conversations": {
-		"tags": renderTagFilter,
+		"tags":                 {Render: renderTagFilter},
+		"created_at":           {Timestamp: "conversations.created_at"},
+		"waiting_since":        {Timestamp: "conversations.waiting_since"},
+		"snoozed_until":        {Timestamp: "conversations.snoozed_until"},
+		"last_message_at":      {Timestamp: "conversations.last_message_at"},
+		"last_interaction_at":  {Timestamp: "conversations.last_interaction_at"},
+		"next_sla_deadline_at": {Timestamp: "conversations.next_sla_deadline_at"},
+		"first_reply_at":       {Timestamp: "conversations.first_reply_at"},
+		"last_resolved_at":     {Timestamp: "conversations.last_resolved_at"},
+		"last_incoming_at": {Timestamp: `(SELECT MAX(created_at) FROM conversation_messages
+			WHERE conversation_id = conversations.id AND type = 'incoming')`},
+		"csat_responded_at": {Timestamp: `(SELECT MAX(response_timestamp) FROM csat_responses
+			WHERE conversation_id = conversations.id)`},
+		"last_ai_handoff_at": {Timestamp: `(SELECT MAX(created_at) FROM ai_agent_events
+			WHERE conversation_id = conversations.id AND type = 'handoff')`},
+		"first_response_breached_at": {Timestamp: "(SELECT first_response_breached_at " + latestAppliedSLA + ")"},
+		"resolution_breached_at":     {Timestamp: "(SELECT resolution_breached_at " + latestAppliedSLA + ")"},
+		"next_response_breached_at": {Timestamp: `(SELECT MAX(breached_at) FROM sla_events
+			WHERE type = 'next_response' AND applied_sla_id = (SELECT id ` + latestAppliedSLA + `))`},
 	},
 }
 
@@ -121,6 +142,7 @@ type Manager struct {
 	whatsappTemplate           WhatsAppTemplateStore
 	incomingMessageQueue       chan models.IncomingMessage
 	outgoingMessageQueue       chan models.Message
+	incomingProcessingMessages sync.Map
 	outgoingProcessingMessages sync.Map
 	closed                     bool
 	closedMu                   sync.RWMutex
@@ -413,6 +435,7 @@ type queries struct {
 	GetMessageSourceIDs                *sqlx.Stmt `query:"get-message-source-ids"`
 	GetPreviousMessages                *sqlx.Stmt `query:"get-previous-messages"`
 	GetEmailSenderMessage              *sqlx.Stmt `query:"get-email-sender-message"`
+	GetAutomatedReplyMessage           *sqlx.Stmt `query:"get-automated-reply-message"`
 	GetConversationUUIDFromMessageUUID *sqlx.Stmt `query:"get-conversation-uuid-from-message-uuid"`
 	MessageExistsBySourceID            *sqlx.Stmt `query:"message-exists-by-source-id"`
 	GetConversationByMessageID         *sqlx.Stmt `query:"get-conversation-by-message-id"`
@@ -1795,14 +1818,22 @@ func (m *Manager) ApplyAction(action amodels.RuleAction, conv models.Conversatio
 			return fmt.Errorf("sending private note: %w", err)
 		}
 	case amodels.ActionReply:
-		// Automated replies always go to the contact only. CCs from the
-		// conversation history are deliberately not carried forward.
-		if conv.InboxChannel == inbox.ChannelEmail && conv.Contact.Email.String == "" {
-			return fmt.Errorf("auto-reply skipped: contact has no email for conversation: %s", conv.UUID)
-		}
-		var to []string
+		var to, cc []string
 		if conv.Contact.Email.String != "" {
 			to = []string{conv.Contact.Email.String}
+		}
+		if conv.InboxChannel == inbox.ChannelEmail {
+			if len(to) == 0 {
+				return fmt.Errorf("auto-reply skipped: contact has no email for conversation: %s", conv.UUID)
+			}
+			inb, err := m.inboxStore.GetDBRecord(conv.InboxID)
+			if err != nil {
+				return fmt.Errorf("fetching inbox for reply action: %w", err)
+			}
+			to, cc, err = m.automatedEmailRecipients(conv, inb)
+			if err != nil {
+				return fmt.Errorf("getting recipients for reply action: %w", err)
+			}
 		}
 		_, err := m.QueueReply(
 			[]mmodels.Media{},
@@ -1812,9 +1843,9 @@ func (m *Manager) ApplyAction(action amodels.RuleAction, conv models.Conversatio
 			conv.UUID,
 			m.RenderStaffTemplate(conv.UUID, user.ID, action.Value[0]),
 			to,
-			nil,
-			nil,
-			"", /** sendFrom **/
+			cc,
+			nil, /** bcc **/
+			"",  /** sendFrom **/
 			map[string]any{"is_automated": true},
 		)
 		if err != nil {
@@ -2062,6 +2093,15 @@ func (m *Manager) SendCSATReply(actorUserID int, conversation models.Conversatio
 		m.lo.Info("CSAT reply skipped: contact has no email for conversation: %s", "conversation_uuid", conversation.UUID)
 		return nil
 	}
+	var to, cc []string
+	if isEmail {
+		to, cc, err = m.automatedEmailRecipients(conversation, inb)
+		if err != nil {
+			m.lo.Error("error getting CSAT recipients", "conversation_uuid", conversation.UUID, "error", err)
+			return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+		}
+	}
+
 	csatResp, err := m.csatStore.Create(conversation.ID)
 	if err != nil {
 		if errors.Is(err, csat.ErrCSATAlreadyExists) {
@@ -2084,10 +2124,7 @@ func (m *Manager) SendCSATReply(actorUserID int, conversation models.Conversatio
 		"csat_uuid":    csatResp.UUID,
 	}
 
-	var (
-		message string
-		to      []string
-	)
+	var message string
 	if isEmail {
 		appRootURL, err := m.settingsStore.GetAppRootURL()
 		if err != nil {
@@ -2105,13 +2142,12 @@ func (m *Manager) SendCSATReply(actorUserID int, conversation models.Conversatio
 			m.lo.Error("error rendering CSAT template", "conversation_uuid", conversation.UUID, "error", err)
 			return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 		}
-		to = []string{conversation.Contact.Email.String}
 	} else {
 		// The widget renders the rating form from the meta, the text is what the agent view shows.
 		message = m.i18n.T("globals.messages.pleaseRateConversation")
 	}
 
-	if _, err := m.QueueReply(nil /**media**/, conversation.InboxID, actorUserID, conversation.ContactID, conversation.UUID, message, to, nil, nil, "" /** sendFrom **/, meta); err != nil {
+	if _, err := m.QueueReply(nil /**media**/, conversation.InboxID, actorUserID, conversation.ContactID, conversation.UUID, message, to, cc, nil /** bcc **/, "" /** sendFrom **/, meta); err != nil {
 		m.lo.Error("error sending CSAT reply", "conversation_uuid", conversation.UUID, "error", err)
 		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
@@ -2345,6 +2381,9 @@ func (c *Manager) ValidateListFilters(filtersJSON string) error {
 		return nil
 	}
 	c.lo.Debug("error validating view filters", "error", err)
+	if errors.Is(err, dbutil.ErrInvalidDuration) {
+		return envelope.NewError(envelope.InputError, c.i18n.T("validation.invalidDuration"), nil)
+	}
 	if errors.Is(err, dbutil.ErrTooManyGroups) {
 		return envelope.NewError(envelope.InputError, c.i18n.Ts("conversation.filters.tooManyGroups", "max", fmt.Sprintf("%d", dbutil.MaxFilterGroups)), nil)
 	}
