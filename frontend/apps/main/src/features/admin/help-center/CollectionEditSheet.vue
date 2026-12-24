@@ -208,13 +208,12 @@ import api from '@/api'
 import { handleHTTPError } from '@shared-ui/utils/http.js'
 import { useEmitter } from '@/composables/useEmitter.js'
 import { EMITTER_EVENTS } from '@/constants/emitterEvents.js'
-import { isValid } from 'date-fns'
-import { formatDateTime } from '@shared-ui/utils/datetime.js'
+import { format, isValid } from 'date-fns'
 
 const { t } = useI18n()
 const formatDate = (value) => {
   const date = new Date(value)
-  return isValid(date) ? formatDateTime(date) : '-'
+  return isValid(date) ? format(date, 'PPpp') : '-'
 }
 
 const props = defineProps({
