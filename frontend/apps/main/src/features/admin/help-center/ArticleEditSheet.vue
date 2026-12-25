@@ -523,8 +523,7 @@ import { useEmitter } from '@/composables/useEmitter.js'
 import { EMITTER_EVENTS } from '@/constants/emitterEvents.js'
 import { useUserStore } from '@/stores/user'
 import { useAppSettingsStore } from '@/stores/appSettings'
-import { isValid } from 'date-fns'
-import { formatDateTime } from '@shared-ui/utils/datetime.js'
+import { format, isValid } from 'date-fns'
 import { Check, ChevronRight, ExternalLink, Link2, Plus, Unlink } from 'lucide-vue-next'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@shared-ui/components/ui/tooltip'
 
@@ -670,7 +669,7 @@ const articleUrl = computed(() => {
 })
 const formatDate = (value) => {
   const date = new Date(value)
-  return isValid(date) ? formatDateTime(date) : '-'
+  return isValid(date) ? format(date, 'PPpp') : '-'
 }
 
 const toFormValues = () => {

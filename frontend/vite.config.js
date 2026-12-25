@@ -5,6 +5,7 @@ import autoprefixer from 'autoprefixer'
 import tailwind from 'tailwindcss'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { deskTime } from './deskTimePlugin.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const require = createRequire(import.meta.url)
@@ -119,7 +120,7 @@ export default defineConfig(({ mode, command }) => {
         },
       },
     },
-    plugins: [vue()],
+    plugins: [deskTime(__dirname), vue()],
     // `root` is the app dir, which would hide the tests living in the other app and in shared-ui.
     test: {
       dir: path.resolve(__dirname),

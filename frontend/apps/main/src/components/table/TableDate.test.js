@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 import { createApp, h } from 'vue'
-import { setTimeFormat } from '@shared-ui/utils/datetime.js'
+import { setTimeFormat } from '@shared-ui/utils/deskTime.js'
 import TableDate from './TableDate.vue'
 
 const afternoon = new Date(2026, 7, 28, 15, 46, 9)

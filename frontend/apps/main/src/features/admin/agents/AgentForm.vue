@@ -187,7 +187,7 @@
           <p class="ui-description">
             <template v-if="apiKeyLastUsedAt">
               {{ $t('globals.messages.lastUsed') }}:
-              {{ formatDateTime(new Date(apiKeyLastUsedAt)) }}.
+              {{ format(new Date(apiKeyLastUsedAt), 'PPpp') }}.
             </template>
             {{ $t('admin.agent.apiKey.description') }}
           </p>
@@ -299,7 +299,7 @@ import { Alert, AlertDescription, AlertTitle } from '@shared-ui/components/ui/al
 import { useI18n } from 'vue-i18n'
 import { useEmitter } from '@main/composables/useEmitter.js'
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents.js'
-import { formatDateTime, formatFullTimestamp } from '@shared-ui/utils/datetime.js'
+import { format } from 'date-fns'
 import api from '@main/api/index.js'
 
 const SECTION_HEADING_CLASS = 'mb-4 ui-heading'
@@ -393,7 +393,7 @@ const onSubmit = form.handleSubmit((values) => {
   props.submitForm(values)
 })
 
-const formatTimestamp = (value) => (value ? formatFullTimestamp(new Date(value)) : 'N/A')
+const formatTimestamp = (value) => (value ? format(new Date(value), 'd MMM yyyy, h:mm a') : 'N/A')
 
 const getInitials = (firstName, lastName) => {
   if (!firstName && !lastName) return ''

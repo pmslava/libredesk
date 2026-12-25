@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import api from '@/api'
-import { setTimeFormat } from '@shared-ui/utils/datetime.js'
+import { setTimeFormat } from '@shared-ui/utils/deskTime.js'
 
 export const useAppSettingsStore = defineStore('settings', {
     state: () => ({
